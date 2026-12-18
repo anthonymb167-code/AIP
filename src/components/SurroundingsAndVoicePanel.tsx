@@ -34,6 +34,17 @@ import {
 } from "../lib/audioStore";
 import { musicEngine } from "../lib/musicEngine";
 import { playRecordedVoiceSample, speakCompanionLine, stopSpeaking, type SpeechFrame } from "../lib/voice";
+import {
+  getCachedMusic,
+  setCachedMusic,
+  getCachedScene,
+  setCachedScene,
+  getMusicPhase,
+  getScenePhase,
+  getFallbackMusic,
+  getFallbackScene,
+  notifyMediaJob,
+} from "../lib/mediaCache";
 
 interface SurroundingsAndVoicePanelProps {
   identity: CompanionIdentity;
@@ -60,6 +71,8 @@ export function SurroundingsAndVoicePanel({
   const [bgPrompt, setBgPrompt] = useState(identity.backgroundPrompt || "");
   const [bgBusy, setBgBusy] = useState(false);
   const [bgError, setBgError] = useState<string | null>(null);
+  const [bgElapsed, setBgElapsed] = useState(0);
+  const [bgCachedNotice, setBgCachedNotice] = useState<string | null>(null);
 
   // Voice recording & analysis state
   const [isRecording, setIsRecording] = useState(false);
@@ -75,6 +88,26 @@ export function SurroundingsAndVoicePanel({
   const [musicBusy, setMusicBusy] = useState(false);
   const [musicError, setMusicError] = useState<string | null>(null);
   const [musicPlaying, setMusicPlaying] = useState(() => musicEngine.isPlaying());
+  const [musicElapsed, setMusicElapsed] = useState(0);
+  const [musicCachedNotice, setMusicCachedNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    let interval: number;
+    if (bgBusy) {
+      setBgElapsed(0);
+      interval = window.setInterval(() => setBgElapsed((sec) => sec + 0.5), 500);
+    }
+    return () => window.clearInterval(interval);
+  }, [bgBusy]);
+
+  useEffect(() => {
+    let interval: number;
+    if (musicBusy) {
+      setMusicElapsed(0);
+      interval = window.setInterval(() => setMusicElapsed((sec) => sec + 0.5), 500);
+    }
+    return () => window.clearInterval(interval);
+  }, [musicBusy]);
 
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
@@ -154,18 +187,71 @@ export function SurroundingsAndVoicePanel({
 
   async function handleGenerateBackground() {
     if (!bgPrompt.trim()) return;
-    setBgBusy(true);
     setBgError(null);
+    setBgCachedNotice(null);
+
+    // 1. Instant Cache Check (0s reload)
+    const cached = getCachedScene(bgPrompt, identity.archetype);
+    if (cached) {
+      onUpdateIdentity({
+        ...identity,
+        backgroundPreset: "custom",
+        backgroundPrompt: bgPrompt.trim(),
+        backgroundSpec: cached,
+      });
+      setBgCachedNotice("Loaded from studio cache (0s)");
+      onLogActivity(`Applied cached surroundings: ${cached.title}`);
+      return;
+    }
+
+    setBgBusy(true);
+    notifyMediaJob({
+      id: `bg_${Date.now()}`,
+      type: "scene",
+      title: `Scene: "${bgPrompt.trim()}"`,
+      status: "processing",
+      progressPhase: "Surveying architectural horizon...",
+      progressPercent: 20,
+      startedAt: Date.now(),
+    });
+
     try {
       const res = await fetch("/api/kith/background", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ prompt: bgPrompt.trim(), identity }),
       });
+
+      if (res.status === 503 || res.status === 429) {
+        const fallback = getFallbackScene(identity.archetype, bgPrompt);
+        onUpdateIdentity({
+          ...identity,
+          backgroundPreset: "custom",
+          backgroundPrompt: bgPrompt.trim(),
+          backgroundSpec: fallback.spec,
+        });
+        setBgError(fallback.message);
+        notifyMediaJob({
+          id: `bg_${Date.now()}`,
+          type: "scene",
+          title: fallback.spec.title,
+          status: "fallback",
+          progressPhase: "Studio Set Applied",
+          progressPercent: 100,
+          isFallback: true,
+          startedAt: Date.now(),
+          completedAt: Date.now(),
+        });
+        return;
+      }
+
       const data = await res.json();
       if (!res.ok) {
         throw new Error(data.error || "Unable to generate surroundings.");
       }
+
+      setCachedScene(bgPrompt, identity.archetype, data);
+
       onUpdateIdentity({
         ...identity,
         backgroundPreset: "custom",
@@ -173,10 +259,37 @@ export function SurroundingsAndVoicePanel({
         backgroundSpec: data,
       });
       onLogActivity(`Generated avatar surroundings: ${data.title}`);
+      notifyMediaJob({
+        id: `bg_${Date.now()}`,
+        type: "scene",
+        title: data.title,
+        status: "completed",
+        progressPhase: "Scene Ready",
+        progressPercent: 100,
+        result: data,
+        startedAt: Date.now(),
+        completedAt: Date.now(),
+      });
     } catch (err) {
-      setBgError(
-        err instanceof Error ? err.message : "Could not generate surroundings."
-      );
+      const fallback = getFallbackScene(identity.archetype, bgPrompt);
+      onUpdateIdentity({
+        ...identity,
+        backgroundPreset: "custom",
+        backgroundPrompt: bgPrompt.trim(),
+        backgroundSpec: fallback.spec,
+      });
+      setBgError(fallback.message);
+      notifyMediaJob({
+        id: `bg_${Date.now()}`,
+        type: "scene",
+        title: fallback.spec.title,
+        status: "fallback",
+        progressPhase: "Studio Set Applied",
+        progressPercent: 100,
+        isFallback: true,
+        startedAt: Date.now(),
+        completedAt: Date.now(),
+      });
     } finally {
       setBgBusy(false);
     }
@@ -231,18 +344,77 @@ export function SurroundingsAndVoicePanel({
 
   async function handleGenerateMusic() {
     if (!musicPrompt.trim()) return;
-    setMusicBusy(true);
     setMusicError(null);
+    setMusicCachedNotice(null);
+
+    // 1. Instant Cache Check (0s reload)
+    const cached = getCachedMusic(musicPrompt, identity.archetype);
+    if (cached) {
+      musicEngine.setVolume(musicVolume);
+      musicEngine.start(cached);
+      onUpdateIdentity({
+        ...identity,
+        musicPreset: "custom",
+        musicEnabled: true,
+        musicPrompt: musicPrompt.trim(),
+        musicSpec: cached,
+      });
+      setMusicCachedNotice("Loaded from studio cache (0s)");
+      onLogActivity(`Played cached soundtrack: ${cached.title}`);
+      return;
+    }
+
+    setMusicBusy(true);
+    notifyMediaJob({
+      id: `mus_${Date.now()}`,
+      type: "music",
+      title: `Soundtrack: "${musicPrompt.trim()}"`,
+      status: "processing",
+      progressPhase: "Arranging harmonic chord progressions...",
+      progressPercent: 25,
+      startedAt: Date.now(),
+    });
+
     try {
       const res = await fetch("/api/kith/music", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ prompt: musicPrompt.trim(), identity }),
       });
+
+      if (res.status === 503 || res.status === 429) {
+        const fallback = getFallbackMusic(identity.archetype, musicPrompt);
+        musicEngine.setVolume(musicVolume);
+        musicEngine.start(fallback.spec);
+        onUpdateIdentity({
+          ...identity,
+          musicPreset: "custom",
+          musicEnabled: true,
+          musicPrompt: musicPrompt.trim(),
+          musicSpec: fallback.spec,
+        });
+        setMusicError(fallback.message);
+        notifyMediaJob({
+          id: `mus_${Date.now()}`,
+          type: "music",
+          title: fallback.spec.title,
+          status: "fallback",
+          progressPhase: "Studio Arrangement Loaded",
+          progressPercent: 100,
+          isFallback: true,
+          startedAt: Date.now(),
+          completedAt: Date.now(),
+        });
+        return;
+      }
+
       const data = await res.json();
       if (!res.ok) {
         throw new Error(data.error || "Unable to generate background music.");
       }
+
+      setCachedMusic(musicPrompt, identity.archetype, data);
+
       musicEngine.setVolume(musicVolume);
       musicEngine.start(data);
       onUpdateIdentity({
@@ -253,10 +425,40 @@ export function SurroundingsAndVoicePanel({
         musicSpec: data,
       });
       onLogActivity(`Generated background soundtrack: ${data.title} (${data.genre})`);
+      notifyMediaJob({
+        id: `mus_${Date.now()}`,
+        type: "music",
+        title: `${data.title} (${data.genre})`,
+        status: "completed",
+        progressPhase: "Soundtrack Ready",
+        progressPercent: 100,
+        result: data,
+        startedAt: Date.now(),
+        completedAt: Date.now(),
+      });
     } catch (err) {
-      setMusicError(
-        err instanceof Error ? err.message : "Could not generate background music."
-      );
+      const fallback = getFallbackMusic(identity.archetype, musicPrompt);
+      musicEngine.setVolume(musicVolume);
+      musicEngine.start(fallback.spec);
+      onUpdateIdentity({
+        ...identity,
+        musicPreset: "custom",
+        musicEnabled: true,
+        musicPrompt: musicPrompt.trim(),
+        musicSpec: fallback.spec,
+      });
+      setMusicError(fallback.message);
+      notifyMediaJob({
+        id: `mus_${Date.now()}`,
+        type: "music",
+        title: fallback.spec.title,
+        status: "fallback",
+        progressPhase: "Studio Arrangement Loaded",
+        progressPercent: 100,
+        isFallback: true,
+        startedAt: Date.now(),
+        completedAt: Date.now(),
+      });
     } finally {
       setMusicBusy(false);
     }
@@ -649,11 +851,37 @@ export function SurroundingsAndVoicePanel({
               {bgBusy ? "Generating..." : "Generate Scene"}
             </button>
           </div>
+
+          {/* Optimistic Restaurant Progress for Scene */}
+          {bgBusy && (
+            <div className="p-3.5 rounded-xl bg-surface-alt border border-edge space-y-2">
+              <div className="flex items-center justify-between text-xs font-semibold">
+                <span className="text-ink flex items-center gap-2">
+                  <Sparkles className="w-3.5 h-3.5 text-accent-ink animate-spin" />
+                  {getScenePhase(bgElapsed).title}
+                </span>
+                <span className="font-mono-tabular text-accent-ink">{getScenePhase(bgElapsed).percent}%</span>
+              </div>
+              <p className="text-[11px] text-ink-muted">{getScenePhase(bgElapsed).detail}</p>
+              <div className="w-full bg-edge h-1.5 rounded-full overflow-hidden">
+                <div
+                  className="bg-accent h-full transition-all duration-300"
+                  style={{ width: `${getScenePhase(bgElapsed).percent}%` }}
+                />
+              </div>
+            </div>
+          )}
+          {bgCachedNotice && (
+            <div className="text-[11px] font-mono-tabular text-emerald-600 dark:text-emerald-400">
+              ✓ {bgCachedNotice}
+            </div>
+          )}
+
           <p className="text-[11px] text-ink-muted leading-relaxed">
             Active: <span className="font-semibold text-ink">{activeBgSpec.title}</span> — {activeBgSpec.description}
           </p>
           {bgError && (
-            <div className="p-2.5 rounded-lg bg-red-50 dark:bg-red-950/60 border border-red-200 dark:border-red-800 text-xs text-red-800 dark:text-red-200">
+            <div className="p-2.5 rounded-lg bg-accent-soft border border-edge text-xs text-ink leading-relaxed">
               {bgError}
             </div>
           )}
